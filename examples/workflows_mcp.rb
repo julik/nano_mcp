@@ -206,6 +206,45 @@ module WorkflowsMCP
       end
     end
 
+    # Asks the user, not the agent, to confirm and give a reason: the agent can start
+    # a cancellation but only a human can finish it
+    class CancelWorkflow < Tool
+      tool_name "cancel_workflow"
+      title "Cancel workflow"
+      description "Cancel one workflow. The user is asked to confirm in a form and say why."
+      input_schema properties: {id: {type: "integer", minimum: 1}}, required: ["id"]
+      mutating(destructive: true)
+
+      # Deep-frozen, or a tool running in another Ractor cannot read it
+      CONFIRMATION = Ractor.make_shareable({
+        properties: {
+          reason: {type: "string", title: "Why cancel it?", minLength: 1, maxLength: 200},
+          notify_hero: {type: "boolean", title: "Tell the hero", default: false}
+        },
+        required: ["reason"]
+      })
+
+      def call(id:)
+        workflow = find!(id)
+        raise NanoMCP::ToolError, "Workflow #{id} is already canceled" if workflow.state == "canceled"
+        raise NanoMCP::ToolError, "Cancelling needs the user's confirmation, and this client cannot ask for it. Cancel it in the admin." unless elicitation?
+
+        answer = input_response(:confirm)
+        if answer.nil?
+          return NanoMCP::Result.elicit(:confirm, message: "Cancel #{workflow.type} #{id} (#{workflow.state}, for #{workflow.hero})?",
+            schema: CONFIRMATION, state: {"state_when_asked" => workflow.state})
+        end
+        return NanoMCP::Result.text("Workflow #{id} was not canceled: the user said no.") unless answer.accepted?
+
+        # It may have moved on while the form was open
+        if request_state["state_when_asked"] != workflow.state
+          raise NanoMCP::ToolError, "Workflow #{id} went from #{request_state["state_when_asked"]} to #{workflow.state} while the user was deciding. Ask again."
+        end
+        context.store.update_state(id, "canceled")
+        NanoMCP::Result.json(serialize(workflow).merge(reason: answer.content[:reason], hero_notified: answer.content[:notify_hero]))
+      end
+    end
+
     class Explode < Tool
       tool_name "explode"
       description "Always raises, for checking that internals stay out of the transcript"
@@ -228,12 +267,13 @@ module WorkflowsMCP
     Tools::GetWorkflow,
     Tools::WorkflowDocs,
     Tools::PauseWorkflows,
+    Tools::CancelWorkflow,
     Tools::Explode
   ].freeze
 
   # Cheap enough to build per request, which is how a host that reads its settings
   # at runtime would do it
-  def self.server(store:, token:, mutations_permitted: false, logger: nil, allowed_origins: [])
+  def self.server(store:, token:, mutations_permitted: false, logger: nil, allowed_origins: [], secret: nil, on_call: nil)
     NanoMCP::Server.new(
       name: "workflows",
       title: "Workflows example (#{ENV.fetch("RACK_ENV", "development")})",
@@ -241,7 +281,9 @@ module WorkflowsMCP
       instructions: INSTRUCTIONS,
       tools: TOOLS,
       allowed_origins: allowed_origins,
-      logger: logger
+      logger: logger,
+      on_call: on_call,
+      secret: secret
     ) do |env, meta|
       next nil unless NanoMCP.token_matches?(NanoMCP.bearer_token(env), token)
       scheme = env["HTTP_X_FORWARDED_PROTO"] || env["rack.url_scheme"]

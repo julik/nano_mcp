@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Tools can ask the user to fill in a form, the 2026-07-28 way: return `Result.elicit`, and read the
+  answer on the client's retry with `Tool#input_response` and `Tool#request_state`. `Tool#elicitation?`
+  says whether the caller can be asked. The server signs the state it hands the client with the new
+  `secret:`, binding it to the tool, its arguments, the bearer token and an expiry.
+- `on_call` events have an `input_required` key.
+
 ## 0.3.0
 
 - `Tool#progress` sends `notifications/progress` while a tool runs. A `tools/call` carrying a

@@ -97,7 +97,33 @@ module NanoMCP
 
     def initialize(context)
       @context = context
+      @can_elicit = false
+      @input_responses = {}.freeze
+      @request_state = nil
     end
+
+    # Whether the caller can be asked to fill in a form with {Result.elicit}. Only a client
+    # of the current revision that declares the `elicitation` capability can.
+    #
+    # @return [Boolean]
+    def elicitation?
+      @can_elicit
+    end
+
+    # The user's answer to the question named `key`, when this call is the retry that
+    # carries it. Nil on the first call, and when the answer did not fit the schema.
+    #
+    # @param key [String, Symbol]
+    # @return [InputResponse, nil]
+    def input_response(key)
+      @input_responses[key.to_s]
+    end
+
+    # The `state:` given to {Result.elicit}, back on the retry, with string keys. Nil on
+    # the first call.
+    #
+    # @return [Object, nil]
+    attr_reader :request_state
 
     # Validates the arguments and calls #call with them as keywords. This is the
     # seam for wrapping every tool of yours at once - a permission check, log tags,
@@ -137,6 +163,13 @@ module NanoMCP
 
     def stream_progress_to(stream)
       @progress_stream = stream
+    end
+
+    # Set by the server before #invoke, so a host's #initialize override needs no new arguments
+    def enter_round(can_elicit:, input_responses:, request_state:)
+      @can_elicit = can_elicit
+      @input_responses = input_responses.freeze
+      @request_state = request_state
     end
   end
 end

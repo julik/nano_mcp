@@ -21,12 +21,13 @@ class RactorTest < Minitest::Test
       Ractor.new(index, MCPRequests::TOKEN, NanoMCP::PROTOCOL_VERSION) do |index, token, version|
         log = StringIO.new
         server = WorkflowsMCP.server(store: WorkflowsMCP::Store.seeded, token: token,
-          mutations_permitted: true, logger: Logger.new(log))
+          mutations_permitted: true, logger: Logger.new(log), secret: "s" * 48)
 
         request = lambda do |method, params = {}, legacy: false|
           headers = {}
           unless legacy
-            params = params.merge("_meta" => {"io.modelcontextprotocol/protocolVersion" => version})
+            params = params.merge("_meta" => {"io.modelcontextprotocol/protocolVersion" => version,
+                                              "io.modelcontextprotocol/clientCapabilities" => {"elicitation" => {}}})
             headers = {"HTTP_MCP_PROTOCOL_VERSION" => version, "HTTP_MCP_METHOD" => method}
             headers["HTTP_MCP_NAME"] = params[:name] if params[:name]
           end
@@ -48,6 +49,9 @@ class RactorTest < Minitest::Test
           pause: request.call("tools/call", {name: "pause_workflows", arguments: {workflow_ids: [4, 8]}}),
           refused: request.call("tools/call", {name: "get_workflow", arguments: {id: "nope"}}),
           legacy: request.call("initialize", {protocolVersion: "2025-06-18"}, legacy: true),
+          asked: (asked = request.call("tools/call", {name: "cancel_workflow", arguments: {id: 1}})),
+          canceled: request.call("tools/call", {name: "cancel_workflow", arguments: {id: 1}, requestState: asked[1].dig("result", "requestState"),
+            inputResponses: {confirm: {action: "accept", content: {reason: "ractor #{index}"}}}}),
           log: log.string
         }
       end
@@ -70,6 +74,8 @@ class RactorTest < Minitest::Test
       assert out[:refused][1].dig("result", "isError")
       assert_equal "2025-06-18", out[:legacy][1].dig("result", "protocolVersion")
       assert_includes out[:log], "tool=pause_workflows era=modern error=false"
+      assert_equal "input_required", out[:asked][1].dig("result", "resultType")
+      assert_equal "ractor #{index}", out[:canceled][1].dig("result", "structuredContent", "reason")
     end
   ensure
     Warning[:experimental] = previous

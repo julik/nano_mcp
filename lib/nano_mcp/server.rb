@@ -28,6 +28,7 @@ module NanoMCP
 
     META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
     META_SERVER_INFO = "io.modelcontextprotocol/serverInfo"
+    META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
 
     PARSE_ERROR = -32700
     INVALID_REQUEST = -32600
@@ -119,10 +120,12 @@ module NanoMCP
     # @param allowed_origins [Array<String>] browser origins allowed to call, none by default
     # @param logger [Logger, nil] gets every internal error, and a line per tool call unless there is an `on_call`
     # @param on_call [#call, nil] receives a frozen Hash after every tool call - see the README
+    # @param secret [String, nil] signs the state of a tool that asks the user something with
+    #   Result.elicit, at least MINIMUM_TOKEN_LENGTH characters. Keep it the same across processes
     # @yieldparam env [Hash] the Rack env
     # @yieldparam meta [Hash] the request's `params._meta`, empty when there is none
     # @yieldreturn [Object, nil] the tool context, or nil/false to refuse with a 401
-    def initialize(name:, version:, tools:, title: nil, instructions: nil, allowed_origins: [], logger: nil, on_call: nil, &authenticate)
+    def initialize(name:, version:, tools:, title: nil, instructions: nil, allowed_origins: [], logger: nil, on_call: nil, secret: nil, &authenticate)
       raise ArgumentError, "Pass a block which authenticates the request and returns the tool context, or nil to refuse" unless authenticate
 
       @name = name.to_s
@@ -133,6 +136,10 @@ module NanoMCP
       @logger = logger
       @on_call = on_call
       @authenticate = authenticate
+      if secret && secret.to_s.length < MINIMUM_TOKEN_LENGTH
+        raise ArgumentError, "secret: must be at least #{MINIMUM_TOKEN_LENGTH} characters"
+      end
+      @secret = secret&.to_s&.dup&.freeze
       @tools = tools.each_with_object({}) do |tool, by_name|
         raise ArgumentError, "#{tool.inspect} is not a NanoMCP::Tool subclass" unless tool.is_a?(Class) && tool < Tool
         tool_name = tool.tool_name.to_s
@@ -202,18 +209,20 @@ module NanoMCP
       validate_modern_request!(method, params, env) if modern
 
       # Everything that can be refused with a real status has been by now, and the
-      # tool lookup goes first too. Past this point we owe the client a 200 stream
+      # tool lookup goes first too - as does checking a requestState, which can be
+      # refused with -32602. Past this point we owe the client a 200 stream
       if method == "tools/call" && (token = progress_token(params)) && accepts_event_stream?(env)
         tool = find_tool!(params)
+        round = input_round(params, tool.tool_name, env, modern)
         stream = ProgressStream.new(token) do |progress_stream|
-          success_body(id, call_tool(tool, params, context, modern, progress_stream), modern)
+          success_body(id, call_tool(tool, params, context, modern, env, round, progress_stream), modern)
         rescue => e
           internal_error_body(id, method, e)
         end
         return [200, stream]
       end
 
-      [200, success_body(id, dispatch(method, params, context, modern), modern)]
+      [200, success_body(id, dispatch(method, params, context, modern, env), modern)]
     rescue ProtocolError => e
       [e.status, error_body(id, e.code, e.message, e.data)]
     rescue => e
@@ -221,7 +230,7 @@ module NanoMCP
     end
 
     def success_body(id, result, modern)
-      result[:resultType] = "complete" if modern
+      result[:resultType] ||= "complete" if modern
       {jsonrpc: "2.0", id: id, result: result}
     end
 
@@ -298,13 +307,15 @@ module NanoMCP
       raise ProtocolError.new("Header mismatch: malformed base64 in Mcp-Name", code: HEADER_MISMATCH, status: 400)
     end
 
-    def dispatch(method, params, context, modern)
+    def dispatch(method, params, context, modern, env)
       case [method, modern]
       in ["server/discover", true] then discover_result
       in ["initialize", false] then initialize_result(params)
       in ["ping", false] then {}
       in ["tools/list", _] then tools_list_result(context, modern)
-      in ["tools/call", _] then call_tool(find_tool!(params), params, context, modern)
+      in ["tools/call", _]
+        tool = find_tool!(params)
+        call_tool(tool, params, context, modern, env, input_round(params, tool.tool_name, env, modern))
       else
         # In the current revision the 404 is how a client tells "no such method"
         # apart from "not an MCP endpoint at all"
@@ -348,32 +359,87 @@ module NanoMCP
       @tools.fetch(name) { raise ProtocolError.new("Unknown tool: #{name}. Call tools/list to see what this server offers.", code: INVALID_PARAMS) }
     end
 
-    def call_tool(tool, params, context, modern, progress_stream = nil)
+    def call_tool(tool, params, context, modern, env, round, progress_stream = nil)
       name = params["name"]
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       era = modern ? "modern" : "legacy"
       begin
         result = begin
           instance = tool.new(context)
+          instance.send(:enter_round, **round)
           instance.send(:stream_progress_to, progress_stream) if progress_stream
           instance.invoke(params["arguments"])
         rescue ToolError => e
           Result.error(e.message)
         end
         raise TypeError, "#{tool}#call returned #{result.class}, not a NanoMCP::Result" unless result.is_a?(Result)
-        shaped = shape(result, modern)
+        shaped = result.input_required? ? ask(result, name, params, env, round[:can_elicit]) : shape(result, modern)
         bytes = JSON.generate(shaped).bytesize
       rescue => e
         exception = e
         raise
       ensure
         elapsed_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000).round(1)
-        error = exception ? true : result.error?
-        log(:info) { "tool=#{name} era=#{era} error=#{error} bytes=#{bytes || "-"} duration_ms=#{elapsed_ms}" } unless @on_call
+        error = exception ? true : (result.error? || shaped&.dig(:isError) == true)
+        input_required = shaped&.dig(:resultType) == "input_required"
+        log(:info) { "tool=#{name} era=#{era} error=#{error}#{" input_required=true" if input_required} bytes=#{bytes || "-"} duration_ms=#{elapsed_ms}" } unless @on_call
         report_call(tool: name, era: era, context: context, arguments: params["arguments"], error: error,
-          bytes: bytes, duration_ms: elapsed_ms, exception: exception)
+          input_required: input_required, bytes: bytes, duration_ms: elapsed_ms, exception: exception)
       end
       shaped
+    end
+
+    # What the tool gets to see of a retry: the answers, but only to the question our own
+    # signed state says was asked, and only once they fit the schema it was asked with
+    def input_round(params, tool_name, env, modern)
+      capabilities = params.dig("_meta", META_CLIENT_CAPABILITIES)
+      can_elicit = modern && !@secret.nil? && capabilities.is_a?(Hash) && capabilities["elicitation"].is_a?(Hash) &&
+        (capabilities["elicitation"].empty? || capabilities["elicitation"].key?("form"))
+      round = {can_elicit: can_elicit, input_responses: {}, request_state: nil}
+      token = params["requestState"]
+      return round if token.nil? || !modern || @secret.nil?
+
+      payload = RequestState.verify(@secret, token, tool: tool_name, arguments: params["arguments"], env: env)
+      unless payload
+        raise ProtocolError.new("requestState was not issued for this call by this server, or it has expired. " \
+          "Call #{tool_name} again without inputResponses and requestState.", code: INVALID_PARAMS)
+      end
+      round[:request_state] = Ractor.make_shareable(payload["s"])
+
+      answer = params.dig("inputResponses", payload["k"])
+      response = answer.is_a?(Hash) && input_response(answer, payload["q"], tool_name)
+      round[:input_responses] = {payload["k"] => response} if response
+      round
+    end
+
+    def input_response(answer, schema, tool_name)
+      action = answer["action"]
+      return nil unless %w[accept decline cancel].include?(action)
+      return InputResponse.new(action, nil) unless action == "accept"
+      InputResponse.new(action, Arguments.validate!(answer["content"], schema.merge("additionalProperties" => false)))
+    rescue ToolError => e
+      log(:warn) { "tool=#{tool_name} got a form answer that does not fit its schema, asking again: #{e.message}" }
+      nil
+    end
+
+    # The input_required result, or an error the agent can read when the client cannot be asked
+    def ask(result, tool_name, params, env, can_elicit)
+      raise ArgumentError, "#{tool_name} returned Result.elicit, which needs secret: on NanoMCP::Server.new" if @secret.nil?
+      request = result.input_request
+      unless can_elicit
+        return {content: [text_block("#{tool_name} needs the user to confirm something in a form, and this client cannot show one " \
+          "(it does not declare the elicitation capability). Ask the user to do this in the application instead.")], isError: true}
+      end
+
+      state = RequestState.issue(@secret, tool: tool_name, arguments: params["arguments"], env: env,
+        key: request[:key], schema: request[:schema], state: request[:state])
+      {
+        resultType: "input_required",
+        inputRequests: {
+          request[:key] => {method: "elicitation/create", params: {mode: "form", message: request[:message], requestedSchema: request[:schema]}}
+        },
+        requestState: state
+      }
     end
 
     def report_call(event)

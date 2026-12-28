@@ -28,11 +28,11 @@ module MCPRequests
   def server_options = {}
 
   # A 2026-07-28 request, with all the headers a conforming client sends
-  def modern(method, params = {}, version: VERSION, headers: {}, meta: {})
+  def modern(method, params = {}, version: VERSION, headers: {}, meta: {}, capabilities: {})
     body_params = params.merge("_meta" => {
       "io.modelcontextprotocol/protocolVersion" => version,
       "io.modelcontextprotocol/clientInfo" => {"name" => "TestClient", "version" => "1.0"},
-      "io.modelcontextprotocol/clientCapabilities" => {}
+      "io.modelcontextprotocol/clientCapabilities" => capabilities
     }.merge(meta))
     standard = {"HTTP_MCP_PROTOCOL_VERSION" => version, "HTTP_MCP_METHOD" => method}
     name = params[:name] || params["name"]

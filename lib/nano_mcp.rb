@@ -54,5 +54,7 @@ end
 require_relative "nano_mcp/version"
 require_relative "nano_mcp/arguments"
 require_relative "nano_mcp/result"
+require_relative "nano_mcp/input_response"
+require_relative "nano_mcp/request_state"
 require_relative "nano_mcp/tool"
 require_relative "nano_mcp/server"
