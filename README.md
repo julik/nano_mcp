@@ -26,7 +26,8 @@ It has:
 - no sessions, no GET stream - every request is one POST, and any process can serve it. The only
   SSE is a tool call's progress, streamed back as the answer to that one POST
 - no runtime dependencies - not even Rack, only `json` and `openssl` from the standard library
-- tools only - no resources, prompts, sampling or elicitation
+- tools only - no resources, prompts or sampling. Tools can ask the user to fill in a form or
+  send them to a page of yours ([elicitation](#asking-the-user)), the stateless way
 
 Clients of revision 2025-11-25 and earlier open with `initialize` instead of putting the protocol
 version in every request. They get answered the way they expect, from the same endpoint, but still
@@ -244,10 +245,94 @@ end
 ```
 
 The keys are `tool`, `era` (`"modern"` or `"legacy"`), `context` (what your block returned),
-`arguments` (as they came off the wire), `error`, `bytes` (of the response, nil if the tool
+`arguments` (as they came off the wire), `error`, `input_required`, `bytes` (of the response, nil if the tool
 raised), `duration_ms` and `exception` (nil unless the tool raised). With an `on_call` the logger no longer gets a line per call, since yours replaces it.
 An `on_call` that raises is logged and otherwise ignored. It runs after the tool, so it can't wrap the tool's own logging -
 put log tags in `#invoke` for that.
+
+### Asking the user
+
+A tool can stop and have the client ask the user - not the agent - to fill in a form, for
+things a human should decide: confirming a payment, checking what was read off a receipt. In the
+current revision this needs no session. The tool returns `Result.elicit`, the client shows the
+form and then calls the tool again with the same arguments plus the answer, and the tool picks up
+where it left off:
+
+```ruby
+class CancelWorkflow < NanoMCP::Tool
+  # Deep-frozen, or a tool running in another Ractor cannot read it
+  CONFIRMATION = Ractor.make_shareable({properties: {reason: {type: "string", minLength: 1}}, required: ["reason"]})
+
+  def call(id:)
+    raise NanoMCP::ToolError, "This needs the user's confirmation; cancel it in the admin" unless elicitation?
+
+    answer = input_response(:confirm)
+    return NanoMCP::Result.elicit(:confirm, message: "Cancel workflow #{id}?", schema: CONFIRMATION, state: {"seen" => "ready"}) unless answer
+    return NanoMCP::Result.text("The user said no") unless answer.accepted?
+
+    request_state["seen"]     # => "ready", what you passed as state:
+    answer.content[:reason]   # checked against CONFIRMATION, symbol keys
+    # ...
+  end
+end
+```
+
+- The server needs `secret:` (at least `MINIMUM_TOKEN_LENGTH` characters, the same in every
+  process). It signs what the client carries between the two calls: the question, its schema,
+  your `state:`, the tool and its arguments, the caller's bearer token and an expiry an hour
+  out. A retry whose state does not match all of these is refused with `-32602`.
+- `state:` is signed, not encrypted: the client can read it. Keep secrets out of it, and keep
+  it small, since it rides along in the request.
+- `elicitation?` is true only for a client of the current revision that declares the
+  `elicitation` capability for forms - which an empty `elicitation: {}` does. Others would need a streamed request in the middle of
+  the call, which this server does not do, so give them another way: returning `Result.elicit`
+  to them anyway gets them an error result saying the client cannot be asked.
+- The schema is the flat kind elicitation allows - strings, numbers, integers, booleans, enums.
+  An accepted answer is checked against it the way arguments are, defaults filled in, and one
+  that does not fit counts as no answer, so the tool asks again.
+- Answers to a question the signed state does not name are dropped, so an answer cannot be
+  supplied without the question having been asked. It is still the client that reports what
+  the user did: the guarantee is as good as the client's.
+- One question per round. A tool that needs a second one asks it on the retry, carrying what it
+  learned so far in `state:`.
+
+#### Sending the user to a page
+
+Some things should not go through the client or the agent at all: a payment, a signature, a
+login with another service, approving an action where your app can see who is logged in. For
+those, return `Result.elicit_url` instead. The client asks the user's consent, opens the page,
+and retries the call. Nothing about what happened on the page comes back through the client -
+the retry only says whether the user agreed to go - so your app records the flow's outcome
+itself, and the tool looks it up:
+
+```ruby
+def call(id:)
+  raise NanoMCP::ToolError, "Approve it in the admin: #{admin_url(id)}" unless elicitation?(:url)
+
+  answer = input_response(:approve)
+  unless answer
+    approval = Approval.create!(workflow_id: id) # your record of the flow, with an unguessable id
+    return NanoMCP::Result.elicit_url(:approve, message: "Approve resuming #{id}", url: approval_url(approval), state: {"approval" => approval.id})
+  end
+  return NanoMCP::Result.text("Not resumed") unless answer.accepted?
+
+  approval = Approval.find(request_state["approval"])
+  # Agreeing to go is not having finished: ask again, with the same url
+  return NanoMCP::Result.elicit_url(:approve, message: "Not approved yet", url: answer.url, state: request_state) if approval.pending?
+  # ...
+end
+```
+
+- On the retry, `input_response(key).url` is the url the tool handed out, and `request_state`
+  its state - both read back from what we signed, not from what the client says. That is how
+  the tool finds its way back to the flow it started.
+- The url must not log anyone in or carry anything secret: the spec forbids pre-authenticated
+  URLs. Put an id of your flow in it, and have the page check that whoever opens it is the
+  user the tool works for.
+- `elicitation?(:url)` is true only when the client declares `elicitation: {url: {}}`. A client
+  without it that gets `Result.elicit_url` anyway receives an error result without the url in
+  it, since the url is meant for the user rather than the transcript. Give it your own fallback.
+- `on_call` events have an `input_required` key, true when the call ended in a question.
 
 ## Public API
 
@@ -258,9 +343,11 @@ This is all of it. Everything else is private, whatever Ruby visibility it happe
 - `NanoMCP::Error`, `NanoMCP::ToolError`
 - `NanoMCP::Tool`: class methods `tool_name`, `title`, `description`, `input_schema`, `annotations`,
   `descriptor(context)`. Instance methods `#initialize(context)`, `#context`, `#invoke(arguments)`, `#call(**)`,
-  `#progress(progress, total: nil, message: nil)`
-- `NanoMCP::Result`: `.text`, `.json`, `.error`, `#text`, `#structured`, `#error?`
-- `NanoMCP::Server`: `.new(name:, version:, tools:, title:, instructions:, allowed_origins:, logger:, on_call:, &authenticate)` and `#call(env)`.
+  `#progress(progress, total: nil, message: nil)`, `#elicitation?(mode = :form)`, `#input_response(key)`, `#request_state`
+- `NanoMCP::Result`: `.text`, `.json`, `.error`, `.elicit(key, message:, schema:, state:)`, `.elicit_url(key, message:, url:, state:)`,
+  `#text`, `#structured`, `#error?`, `#input_required?`
+- `NanoMCP::InputResponse`: `#action`, `#content`, `#mode`, `#url`, `#accepted?`, `#declined?`, `#cancelled?`
+- `NanoMCP::Server`: `.new(name:, version:, tools:, title:, instructions:, allowed_origins:, logger:, on_call:, secret:, &authenticate)` and `#call(env)`.
   The block is called with `(env, meta)`
 
 ## Protocol behaviour
@@ -274,6 +361,7 @@ This is all of it. Everything else is private, whatever Ruby visibility it happe
 | `ping` | gone | `{}` |
 | Results | `resultType: "complete"`, `ttlMs`/`cacheScope` on lists | plain |
 | Structured results | `structuredContent` plus a text block | JSON in a text block |
+| `Result.elicit`, `Result.elicit_url` | `resultType: "input_required"`, answered on the retry | an error result: the client cannot be asked |
 
 In both eras:
 
@@ -295,6 +383,19 @@ bundle install
 bundle exec rake          # tests and standard
 WORKFLOWS_MCP_TOKEN=$(ruby -rsecurerandom -e 'puts SecureRandom.hex(32)') rackup examples/config.ru
 ```
+
+To try both kinds of asking the user, let the example mutate and give its approval page a password:
+
+```
+export WORKFLOWS_MCP_TOKEN=$(ruby -rsecurerandom -e 'puts SecureRandom.hex(32)')
+export WORKFLOWS_ADMIN_PASSWORD=$(ruby -rsecurerandom -e 'puts SecureRandom.hex(16)')
+WORKFLOWS_MCP_MUTATIONS=1 rackup examples/config.ru
+```
+
+Then, from a client that declares elicitation, ask the agent to cancel workflow 1: `cancel_workflow`
+asks you for a reason in a form. Ask it to resume workflow 2, which is paused: `resume_workflow`
+sends you to `/admin/approvals/...`, where you log in with any user name and the password and
+approve or deny. Until you do, continuing in the client brings the same page back.
 
 ## License
 
