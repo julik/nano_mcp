@@ -27,7 +27,7 @@ class RactorTest < Minitest::Test
           headers = {}
           unless legacy
             params = params.merge("_meta" => {"io.modelcontextprotocol/protocolVersion" => version,
-                                              "io.modelcontextprotocol/clientCapabilities" => {"elicitation" => {}}})
+                                              "io.modelcontextprotocol/clientCapabilities" => {"elicitation" => {"form" => {}, "url" => {}}}})
             headers = {"HTTP_MCP_PROTOCOL_VERSION" => version, "HTTP_MCP_METHOD" => method}
             headers["HTTP_MCP_NAME"] = params[:name] if params[:name]
           end
@@ -52,6 +52,7 @@ class RactorTest < Minitest::Test
           asked: (asked = request.call("tools/call", {name: "cancel_workflow", arguments: {id: 1}})),
           canceled: request.call("tools/call", {name: "cancel_workflow", arguments: {id: 1}, requestState: asked[1].dig("result", "requestState"),
             inputResponses: {confirm: {action: "accept", content: {reason: "ractor #{index}"}}}}),
+          sent_away: request.call("tools/call", {name: "resume_workflow", arguments: {id: 2}}),
           log: log.string
         }
       end
@@ -76,6 +77,7 @@ class RactorTest < Minitest::Test
       assert_includes out[:log], "tool=pause_workflows era=modern error=false"
       assert_equal "input_required", out[:asked][1].dig("result", "resultType")
       assert_equal "ractor #{index}", out[:canceled][1].dig("result", "structuredContent", "reason")
+      assert_equal "url", out[:sent_away][1].dig("result", "inputRequests", "approve", "params", "mode")
     end
   ensure
     Warning[:experimental] = previous

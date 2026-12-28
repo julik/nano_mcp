@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 module NanoMCP
-  # What a tool returns from #call. Build one with {.text}, {.json}, {.error} or {.elicit};
+  # What a tool returns from #call. Build one with {.text}, {.json}, {.error}, {.elicit} or {.elicit_url};
   # the server shapes it for whichever protocol revision the caller speaks.
   class Result
     # Prose for the agent to read.
@@ -51,8 +51,30 @@ module NanoMCP
       requested = JSON.parse(JSON.generate(schema))
       requested["type"] = "object"
       requested["properties"] ||= {}
-      request = {key: key.to_s, message: message.to_s, schema: requested, state: JSON.parse(JSON.generate([state])).first}
+      request = {mode: "form", key: key.to_s, message: message.to_s, schema: requested, state: JSON.parse(JSON.generate([state])).first}
       new("Waiting for the user to answer: #{message}", nil, false, Ractor.make_shareable(request))
+    end
+
+    # Sends the user to a page of yours, for what must not pass through the client or the agent:
+    # a payment, a signature, a login somewhere else. The client asks the user's consent, opens
+    # the page, and then calls the tool again, and there {Tool#input_response} has the `url` you
+    # gave and {Tool#request_state} your `state:` - so you can look up the flow you started
+    # and whether the user finished it. Accepting only means the user agreed to go there: if
+    # the flow is not finished yet, return this again, with the same url.
+    #
+    # The url must not log anyone in or carry anything secret, and the page must check that
+    # whoever opens it is the user the tool is working for.
+    #
+    # @param key [String, Symbol] names the question, {Tool#input_response} takes it back
+    # @param message [String] why the user should go there
+    # @param url [String] an absolute http(s) URL
+    # @param state [Object, nil] what the tool needs on the retry, such as the flow's id
+    # @return [Result]
+    def self.elicit_url(key, message:, url:, state: nil)
+      url = url.to_s
+      raise ArgumentError, "url must be an absolute http(s) URL, got #{url.inspect}" unless %r{\Ahttps?://[^/\s]+}i.match?(url)
+      request = {mode: "url", key: key.to_s, message: message.to_s, url: url, state: JSON.parse(JSON.generate([state])).first}
+      new("Waiting for the user to finish at #{url}", nil, false, Ractor.make_shareable(request))
     end
 
     # The spec suggests repeating the data as JSON in the text block, but a client

@@ -373,7 +373,7 @@ module NanoMCP
           Result.error(e.message)
         end
         raise TypeError, "#{tool}#call returned #{result.class}, not a NanoMCP::Result" unless result.is_a?(Result)
-        shaped = result.input_required? ? ask(result, name, params, env, round[:can_elicit]) : shape(result, modern)
+        shaped = result.input_required? ? ask(result, name, params, env, round[:elicitation_modes]) : shape(result, modern)
         bytes = JSON.generate(shaped).bytesize
       rescue => e
         exception = e
@@ -393,9 +393,7 @@ module NanoMCP
     # signed state says was asked, and only once they fit the schema it was asked with
     def input_round(params, tool_name, env, modern)
       capabilities = params.dig("_meta", META_CLIENT_CAPABILITIES)
-      can_elicit = modern && !@secret.nil? && capabilities.is_a?(Hash) && capabilities["elicitation"].is_a?(Hash) &&
-        (capabilities["elicitation"].empty? || capabilities["elicitation"].key?("form"))
-      round = {can_elicit: can_elicit, input_responses: {}, request_state: nil}
+      round = {elicitation_modes: elicitation_modes(capabilities, modern), input_responses: {}, request_state: nil}
       token = params["requestState"]
       return round if token.nil? || !modern || @secret.nil?
 
@@ -407,38 +405,50 @@ module NanoMCP
       round[:request_state] = Ractor.make_shareable(payload["s"])
 
       answer = params.dig("inputResponses", payload["k"])
-      response = answer.is_a?(Hash) && input_response(answer, payload["q"], tool_name)
+      response = answer.is_a?(Hash) && input_response(answer, payload, tool_name)
       round[:input_responses] = {payload["k"] => response} if response
       round
     end
 
-    def input_response(answer, schema, tool_name)
+    # An empty `elicitation` capability means forms only, as the spec says
+    def elicitation_modes(capabilities, modern)
+      return [] unless modern && @secret && capabilities.is_a?(Hash) && capabilities["elicitation"].is_a?(Hash)
+      declared = capabilities["elicitation"]
+      declared.empty? ? ["form"] : %w[form url].select { |mode| declared.key?(mode) }
+    end
+
+    # A URL answer has no content: what happened at the url is the host's to find out
+    def input_response(answer, payload, tool_name)
       action = answer["action"]
       return nil unless %w[accept decline cancel].include?(action)
+      return InputResponse.new(action, nil, mode: "url", url: payload["u"]) if payload["m"] == "url"
       return InputResponse.new(action, nil) unless action == "accept"
-      InputResponse.new(action, Arguments.validate!(answer["content"], schema.merge("additionalProperties" => false)))
+      InputResponse.new(action, Arguments.validate!(answer["content"], payload["q"].merge("additionalProperties" => false)))
     rescue ToolError => e
       log(:warn) { "tool=#{tool_name} got a form answer that does not fit its schema, asking again: #{e.message}" }
       nil
     end
 
     # The input_required result, or an error the agent can read when the client cannot be asked
-    def ask(result, tool_name, params, env, can_elicit)
-      raise ArgumentError, "#{tool_name} returned Result.elicit, which needs secret: on NanoMCP::Server.new" if @secret.nil?
+    def ask(result, tool_name, params, env, modes)
+      raise ArgumentError, "#{tool_name} asked the user something, which needs secret: on NanoMCP::Server.new" if @secret.nil?
       request = result.input_request
-      unless can_elicit
-        return {content: [text_block("#{tool_name} needs the user to confirm something in a form, and this client cannot show one " \
-          "(it does not declare the elicitation capability). Ask the user to do this in the application instead.")], isError: true}
+      unless modes.include?(request[:mode])
+        what = (request[:mode] == "url") ? "to finish something on a web page, and this client cannot send them to one" :
+          "to confirm something in a form, and this client cannot show one"
+        return {content: [text_block("#{tool_name} needs the user #{what} (it does not declare the elicitation capability " \
+          "for #{request[:mode]} mode). Ask the user to do this in the application instead.")], isError: true}
       end
 
-      state = RequestState.issue(@secret, tool: tool_name, arguments: params["arguments"], env: env,
-        key: request[:key], schema: request[:schema], state: request[:state])
+      elicit = if request[:mode] == "url"
+        {mode: "url", message: request[:message], url: request[:url]}
+      else
+        {mode: "form", message: request[:message], requestedSchema: request[:schema]}
+      end
       {
         resultType: "input_required",
-        inputRequests: {
-          request[:key] => {method: "elicitation/create", params: {mode: "form", message: request[:message], requestedSchema: request[:schema]}}
-        },
-        requestState: state
+        inputRequests: {request[:key] => {method: "elicitation/create", params: elicit}},
+        requestState: RequestState.issue(@secret, tool: tool_name, arguments: params["arguments"], env: env, request: request)
       }
     end
 

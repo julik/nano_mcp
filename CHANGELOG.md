@@ -6,6 +6,9 @@
   answer on the client's retry with `Tool#input_response` and `Tool#request_state`. `Tool#elicitation?`
   says whether the caller can be asked. The server signs the state it hands the client with the new
   `secret:`, binding it to the tool, its arguments, the bearer token and an expiry.
+- Tools can also send the user to a page of the host's with `Result.elicit_url`, for what should not
+  pass through the client: payments, signatures, approvals. On the retry `InputResponse#url` and
+  `Tool#request_state` lead the tool back to the flow it started. `Tool#elicitation?` takes the mode.
 - `on_call` events have an `input_required` key.
 
 ## 0.3.0

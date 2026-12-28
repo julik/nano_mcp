@@ -7,6 +7,7 @@
 #
 # Run it with `rackup examples/config.ru` and point a client at http://localhost:9292/mcp
 require "nano_mcp"
+require "securerandom"
 
 module WorkflowsMCP
   STATES = %w[ready performing paused finished canceled].freeze
@@ -17,6 +18,7 @@ module WorkflowsMCP
   class Store
     def initialize(workflows = [])
       @workflows = workflows.to_h { |workflow| [workflow.id, workflow] }
+      @approvals = {}
       @mutex = Mutex.new
     end
 
@@ -40,11 +42,25 @@ module WorkflowsMCP
     def update_state(id, state)
       @mutex.synchronize { @workflows[id]&.state = state }
     end
+
+    # An approval an operator gives on an admin page, where they are logged in. The id
+    # only names it, so a url carrying one lets nobody in
+    def request_approval(workflow_id)
+      SecureRandom.hex(16).tap { |id| @mutex.synchronize { @approvals[id] = {workflow_id: workflow_id, status: "pending"} } }
+    end
+
+    def approval(id) = @approvals[id]
+
+    def decide_approval(id, status)
+      @mutex.synchronize { @approvals[id][:status] = status }
+    end
   end
 
   # What every tool sees for one request
   Context = Struct.new(:store, :identity, :mutations_permitted, :base_url) do
     def workflow_url(id) = "#{base_url}/admin/workflows/#{id}"
+
+    def approval_url(id) = "#{base_url}/admin/approvals/#{id}"
   end
 
   # The house base class, like GenevaDrive::Admin::MCP::Tool: the mutation gate lives
@@ -245,6 +261,43 @@ module WorkflowsMCP
       end
     end
 
+    # Sends the user to the admin to approve, rather than asking in a form: the admin knows
+    # who is logged in, and the agent never sees the approval happen
+    class ResumeWorkflow < Tool
+      tool_name "resume_workflow"
+      title "Resume workflow"
+      description "Resume a paused workflow. An operator approves it in the admin, where the user is sent."
+      input_schema properties: {id: {type: "integer", minimum: 1}}, required: ["id"]
+      mutating
+
+      def call(id:)
+        workflow = find!(id)
+        raise NanoMCP::ToolError, "Workflow #{id} is #{workflow.state}, only paused ones can be resumed" unless workflow.state == "paused"
+        raise NanoMCP::ToolError, "Resuming needs an approval in the admin, and this client cannot send the user there. Approve it at #{context.workflow_url(id)}." unless elicitation?(:url)
+
+        answer = input_response(:approve)
+        if answer.nil?
+          approval_id = context.store.request_approval(id)
+          return NanoMCP::Result.elicit_url(:approve, message: "Approve resuming #{workflow.type} #{id} in the admin",
+            url: context.approval_url(approval_id), state: {"approval" => approval_id})
+        end
+        return NanoMCP::Result.text("Workflow #{id} stays paused: the user did not go to approve it.") unless answer.accepted?
+
+        approval = context.store.approval(request_state["approval"])
+        case approval&.fetch(:status)
+        when "approved"
+          context.store.update_state(id, "ready")
+          NanoMCP::Result.json(serialize(workflow))
+        when "denied"
+          NanoMCP::Result.text("Workflow #{id} stays paused: the operator denied it.")
+        else
+          # Going there is not finishing there. Same url again, so it is the same approval
+          NanoMCP::Result.elicit_url(:approve, message: "The approval for workflow #{id} is not given yet. Finish it in the admin, then continue.",
+            url: answer.url, state: request_state)
+        end
+      end
+    end
+
     class Explode < Tool
       tool_name "explode"
       description "Always raises, for checking that internals stay out of the transcript"
@@ -268,6 +321,7 @@ module WorkflowsMCP
     Tools::WorkflowDocs,
     Tools::PauseWorkflows,
     Tools::CancelWorkflow,
+    Tools::ResumeWorkflow,
     Tools::Explode
   ].freeze
 

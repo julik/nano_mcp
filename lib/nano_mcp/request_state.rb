@@ -13,17 +13,19 @@ module NanoMCP
 
     module_function
 
-    def issue(secret, tool:, arguments:, env:, key:, schema:, state:, now: Time.now.to_i)
+    def issue(secret, tool:, arguments:, env:, request:, now: Time.now.to_i)
       payload = {
         "v" => VERSION,
         "t" => tool,
         "a" => digest(canonical(arguments)),
         "p" => principal(env),
         "x" => now + TTL_SECONDS,
-        "k" => key,
-        "q" => schema,
-        "s" => state
-      }
+        "m" => request[:mode],
+        "k" => request[:key],
+        "q" => request[:schema],
+        "u" => request[:url],
+        "s" => request[:state]
+      }.compact
       data = encode(JSON.generate(payload))
       "#{data}.#{encode(mac(secret, data))}"
     end

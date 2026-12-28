@@ -97,17 +97,19 @@ module NanoMCP
 
     def initialize(context)
       @context = context
-      @can_elicit = false
+      @elicitation_modes = [].freeze
       @input_responses = {}.freeze
       @request_state = nil
     end
 
-    # Whether the caller can be asked to fill in a form with {Result.elicit}. Only a client
-    # of the current revision that declares the `elicitation` capability can.
+    # Whether the caller can be asked: with a form ({Result.elicit}) or by being sent to a
+    # page ({Result.elicit_url}). Only a client of the current revision that declares the
+    # `elicitation` capability for that mode can.
     #
+    # @param mode [Symbol, String] :form or :url
     # @return [Boolean]
-    def elicitation?
-      @can_elicit
+    def elicitation?(mode = :form)
+      @elicitation_modes.include?(mode.to_s)
     end
 
     # The user's answer to the question named `key`, when this call is the retry that
@@ -166,8 +168,8 @@ module NanoMCP
     end
 
     # Set by the server before #invoke, so a host's #initialize override needs no new arguments
-    def enter_round(can_elicit:, input_responses:, request_state:)
-      @can_elicit = can_elicit
+    def enter_round(elicitation_modes:, input_responses:, request_state:)
+      @elicitation_modes = elicitation_modes.freeze
       @input_responses = input_responses.freeze
       @request_state = request_state
     end
