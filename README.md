@@ -384,6 +384,19 @@ bundle exec rake          # tests and standard
 WORKFLOWS_MCP_TOKEN=$(ruby -rsecurerandom -e 'puts SecureRandom.hex(32)') rackup examples/config.ru
 ```
 
+To try both kinds of asking the user, let the example mutate and give its approval page a password:
+
+```
+export WORKFLOWS_MCP_TOKEN=$(ruby -rsecurerandom -e 'puts SecureRandom.hex(32)')
+export WORKFLOWS_ADMIN_PASSWORD=$(ruby -rsecurerandom -e 'puts SecureRandom.hex(16)')
+WORKFLOWS_MCP_MUTATIONS=1 rackup examples/config.ru
+```
+
+Then, from a client that declares elicitation, ask the agent to cancel workflow 1: `cancel_workflow`
+asks you for a reason in a form. Ask it to resume workflow 2, which is paused: `resume_workflow`
+sends you to `/admin/approvals/...`, where you log in with any user name and the password and
+approve or deny. Until you do, continuing in the client brings the same page back.
+
 ## License
 
 MIT

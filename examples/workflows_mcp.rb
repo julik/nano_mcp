@@ -8,6 +8,7 @@
 # Run it with `rackup examples/config.ru` and point a client at http://localhost:9292/mcp
 require "nano_mcp"
 require "securerandom"
+require "uri"
 
 module WorkflowsMCP
   STATES = %w[ready performing paused finished canceled].freeze
@@ -306,6 +307,57 @@ module WorkflowsMCP
         raise "secret row data"
       end
     end
+  end
+
+  # The admin page resume_workflow sends the user to, at /admin/approvals/:id. The id in
+  # the url only names the approval: the page itself checks who is looking, with the
+  # operator's own password, since the url passes through the client and the spec forbids
+  # urls that let anyone in. A real admin would use its login session instead.
+  class ApprovalPage
+    def initialize(store:, password:)
+      @store = store
+      @password = password
+    end
+
+    def call(env)
+      return [401, {"content-type" => "text/plain", "www-authenticate" => %(Basic realm="workflows admin")}, ["Log in as the operator"]] unless operator?(env)
+
+      id = env["PATH_INFO"].to_s.delete_prefix("/")
+      approval = @store.approval(id)
+      return [404, {"content-type" => "text/plain"}, ["No such approval"]] unless approval
+
+      if env["REQUEST_METHOD"] == "POST"
+        decision = URI.decode_www_form(env["rack.input"].read).to_h["decision"]
+        return [400, {"content-type" => "text/plain"}, ["Approve or deny"]] unless %w[approved denied].include?(decision)
+        @store.decide_approval(id, decision) if approval[:status] == "pending"
+      end
+      [200, {"content-type" => "text/html"}, [page(id, @store.approval(id), @store.find(approval[:workflow_id]))]]
+    end
+
+    private
+
+    def operator?(env)
+      user_password = env["HTTP_AUTHORIZATION"].to_s[/\ABasic (.+)\z/, 1].to_s.unpack1("m").to_s
+      NanoMCP.token_matches?(user_password.split(":", 2).last, @password)
+    end
+
+    def page(id, approval, workflow)
+      action = (approval[:status] == "pending") ? <<~HTML : "<p>#{escape(approval[:status].capitalize)}. You can go back to your agent and tell it to continue.</p>"
+        <form method="post">
+          <button name="decision" value="approved">Approve</button>
+          <button name="decision" value="denied">Deny</button>
+        </form>
+      HTML
+      <<~HTML
+        <!DOCTYPE html>
+        <title>Resume workflow #{workflow.id}?</title>
+        <h1>Resume #{escape(workflow.type)} #{workflow.id}?</h1>
+        <p>An agent asked to resume it. It is #{escape(workflow.state)}, for #{escape(workflow.hero)}.</p>
+        #{action}
+      HTML
+    end
+
+    def escape(text) = text.to_s.gsub("&", "&amp;").gsub("<", "&lt;").gsub(">", "&gt;").gsub('"', "&quot;")
   end
 
   INSTRUCTIONS = <<~TEXT
